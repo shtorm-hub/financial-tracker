@@ -31,6 +31,54 @@ def check_database(path):
         version = connection.execute('PRAGMA user_version').fetchone()[0]
         if version != SCHEMA_VERSION:
             raise RuntimeError('Database schema requires an explicit migration')
+        required = {
+            'users': {'id', 'username', 'password_hash'},
+            'transactions': {'id', 'type', 'amount', 'category', 'description', 'date', 'user_id'},
+            'auth_sessions': {'token_hash', 'user_id', 'expires_at'},
+            'login_attempts': {'id', 'ip_hash', 'username_hash', 'attempted_at'},
+            'goals': {'id', 'user_id', 'title', 'target_amount', 'saved_amount', 'deadline', 'created_at'},
+            'idempotency_records': {'user_id', 'idempotency_key', 'operation', 'resource_id', 'request_fingerprint', 'response_status', 'response_body', 'created_at', 'expires_at'},
+        }
+        indexes = {'idx_transactions_user_id': ('transactions', ['user_id']),
+                   'idx_auth_sessions_user': ('auth_sessions', ['user_id']),
+                   'idx_auth_sessions_expiry': ('auth_sessions', ['expires_at']),
+                   'idx_attempt_ip_time': ('login_attempts', ['ip_hash', 'attempted_at']),
+                   'idx_attempt_user_time': ('login_attempts', ['username_hash', 'attempted_at']),
+                   'idx_attempt_time': ('login_attempts', ['attempted_at']),
+                   'idx_goals_user_id': ('goals', ['user_id']),
+                   'idx_idempotency_expiry': ('idempotency_records', ['expires_at'])}
+        integer_columns = {'id', 'user_id', 'amount', 'target_amount', 'saved_amount', 'expires_at', 'attempted_at', 'resource_id', 'response_status', 'created_at'}
+        required_not_null = {'users': {'username', 'password_hash'},
+                             'auth_sessions': {'user_id', 'expires_at'},
+                             'login_attempts': {'ip_hash', 'username_hash', 'attempted_at'},
+                             'goals': {'user_id', 'title', 'target_amount', 'saved_amount', 'created_at'},
+                             'idempotency_records': {'user_id', 'idempotency_key', 'operation', 'request_fingerprint', 'response_status', 'response_body', 'created_at', 'expires_at'}}
+        for table, columns in required.items():
+            actual = {row[1]: row for row in connection.execute(f'PRAGMA table_info({table})')}
+            if not columns <= actual.keys():
+                raise RuntimeError('Incompatible database schema')
+            for column in columns:
+                expected_type = 'INTEGER' if column in integer_columns and not (table == 'goals' and column == 'created_at') else 'TEXT'
+                if actual[column][2].upper() != expected_type:
+                    raise RuntimeError('Incompatible database column types')
+            if any(not actual[column][3] for column in required_not_null.get(table, set())):
+                raise RuntimeError('Incompatible database null constraints')
+            pk = 'token_hash' if table == 'auth_sessions' else ('id' if table != 'idempotency_records' else None)
+            if pk and not actual[pk][5]:
+                raise RuntimeError('Incompatible database primary key')
+        for name, (table, columns) in indexes.items():
+            found = {row[1] for row in connection.execute(f'PRAGMA index_list({table})')}
+            actual = [row[2] for row in connection.execute(f'PRAGMA index_info({name})')]
+            if name not in found or actual != columns:
+                raise RuntimeError('Incompatible database indexes')
+        for table, column in [('transactions','user_id'), ('auth_sessions','user_id'), ('goals','user_id'), ('idempotency_records','user_id')]:
+            fks = {(row[2], row[3], row[4]) for row in connection.execute(f'PRAGMA foreign_key_list({table})')}
+            if ('users', column, 'id') not in fks:
+                raise RuntimeError('Incompatible database foreign keys')
+        for table, columns in [('users', ['username']), ('idempotency_records', ['user_id', 'idempotency_key'])]:
+            unique = [row[1] for row in connection.execute(f'PRAGMA index_list({table})') if row[2] and not row[4]]
+            if not any([r[2] for r in connection.execute(f'PRAGMA index_info("{name}")')] == columns for name in unique):
+                raise RuntimeError('Incompatible database unique constraints')
 
 
 def migrate_database(path):
@@ -114,11 +162,11 @@ def reserve_login_attempt(path, ip_hash, username_hash, now, window, ip_limit, u
         try:
             connection.execute('BEGIN IMMEDIATE')
             cutoff = now - window
-            connection.execute('DELETE FROM login_attempts WHERE attempted_at <= ?', (cutoff,))
+            connection.execute("DELETE FROM login_attempts WHERE id IN (SELECT id FROM login_attempts WHERE ip_hash NOT LIKE 'reg:%' AND attempted_at <= ? LIMIT 100)", (cutoff,))
             retry = 0
             for column, key, limit in (('ip_hash', ip_hash, ip_limit), ('username_hash', username_hash, user_limit)):
                 count, oldest = connection.execute(
-                    f'SELECT COUNT(*), MIN(attempted_at) FROM login_attempts WHERE {column} = ?', (key,)
+                    f'SELECT COUNT(*), MIN(attempted_at) FROM login_attempts WHERE {column} = ? AND attempted_at > ?', (key, cutoff)
                 ).fetchone()
                 if count >= limit:
                     retry = max(retry, oldest + window - now)
@@ -131,6 +179,17 @@ def reserve_login_attempt(path, ip_hash, username_hash, now, window, ip_limit, u
             connection.rollback()
             raise
 
+
+def reserve_registration_attempt(path, ip_hash, now, window, limit):
+    """Reserve one IP attempt atomically, without affecting login limits."""
+    with write_transaction(path) as connection:
+        cutoff = now - window
+        connection.execute("DELETE FROM login_attempts WHERE id IN (SELECT id FROM login_attempts WHERE ip_hash LIKE 'reg:%' AND attempted_at <= ? LIMIT 100)", (cutoff,))
+        count, oldest = connection.execute('SELECT COUNT(*), MIN(attempted_at) FROM login_attempts WHERE ip_hash = ? AND attempted_at > ?', (ip_hash, cutoff)).fetchone()
+        if count >= limit:
+            return max(1, oldest + window - now)
+        connection.execute('INSERT INTO login_attempts (ip_hash, username_hash, attempted_at) VALUES (?, ?, ?)', (ip_hash, 'registration', now))
+        return 0
 
 def create_session(path, token_hash, user_id, expires_at, now):
     with closing(connect(path)) as connection, connection:
@@ -298,8 +357,14 @@ def change_goal(path, user_id, goal_id, title, target, deadline):
         return goal_row(connection, user_id, goal_id)
 
 
-def remove_goal(path, user_id, goal_id):
+def remove_goal(path, user_id, goal_id, expected_saved=None):
     with write_transaction(path) as connection:
+        if expected_saved is not None:
+            goal = goal_row(connection, user_id, goal_id)
+            if goal is None:
+                return False
+            if goal['saved_amount'] != expected_saved:
+                raise FinancialConflict('goal_changed')
         return connection.execute('DELETE FROM goals WHERE id = ? AND user_id = ?', (goal_id, user_id)).rowcount > 0
 
 

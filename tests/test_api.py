@@ -797,3 +797,104 @@ def test_idempotency_goal_concurrent_replay_after_deletion(tmp_path):
     assert remove_goal(db,1,goal)
     replay=idempotent_financial_operation(db,1,key,'deposit',goal,(25,))
     assert replay[2] is True and replay[1]==responses[0][1]
+
+
+def test_registration_limit_and_spoofed_forwarding(raw_client, monkeypatch):
+    import app as module
+    application=raw_client.application
+    application.config.update(REGISTRATION_IP_LIMIT=2, REGISTRATION_WINDOW=60)
+    client=AuthenticatedClient(raw_client)
+    hashed=[]
+    original=module.generate_password_hash
+    def track(*args, **kwargs):
+        hashed.append(1); return original(*args, **kwargs)
+    monkeypatch.setattr(module,'generate_password_hash',track)
+    for i in range(2):
+        assert client.post('/api/auth/register',json={'username':f'user_{i}','password':'valid-password-123'},headers={'X-Forwarded-For':f'10.0.0.{i}'}).status_code==201
+    result=client.post('/api/auth/register',json={'username':'user_2','password':'valid-password-123'},headers={'X-Forwarded-For':'8.8.8.8'})
+    assert result.status_code==429 and int(result.headers['Retry-After'])>0 and len(hashed)==2
+    assert client.post('/api/auth/register',json={'username':'user_3','password':'valid-password-123'},environ_base={'REMOTE_ADDR':'10.0.0.99'}).status_code==201
+
+
+def test_registration_limit_concurrent_and_expiry(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from database import migrate_database,migrate_security_v2,migrate_goals_v3,migrate_idempotency_v4,reserve_registration_attempt
+    db=tmp_path/'limit.db';migrate_database(db);migrate_security_v2(db);migrate_goals_v3(db);migrate_idempotency_v4(db)
+    def attempt(_): return reserve_registration_attempt(db,'reg:test',1000,60,3)
+    with ThreadPoolExecutor(max_workers=6) as pool: results=list(pool.map(attempt,range(6)))
+    assert results.count(0)==3 and sum(x>0 for x in results)==3
+    assert reserve_registration_attempt(db,'reg:test',1060,60,3)==0
+
+
+def test_registration_storage_failure_closed(raw_client, monkeypatch):
+    import app as module
+    def fail(*args,**kwargs): raise sqlite3.OperationalError('storage unavailable')
+    monkeypatch.setattr(module,'reserve_registration_attempt',fail)
+    c=AuthenticatedClient(raw_client)
+    assert c.post('/api/auth/register',json={'username':'bob','password':'valid-password-123'}).status_code==503
+
+
+def test_security_headers_and_hsts(raw_client):
+    app=raw_client.application
+    response=raw_client.get('/dashboard')
+    assert "script-src 'self'" in response.headers['Content-Security-Policy']
+    assert "frame-ancestors 'none'" in response.headers['Content-Security-Policy']
+    assert "'unsafe-inline'" not in response.headers['Content-Security-Policy']
+    assert response.headers['X-Frame-Options']=='DENY'
+    assert response.headers['X-Content-Type-Options']=='nosniff'
+    assert response.headers['Cache-Control']=='no-store'
+    assert 'Strict-Transport-Security' not in response.headers
+    app.config['ENABLE_HSTS']=True
+    assert 'Strict-Transport-Security' not in raw_client.get('/dashboard').headers
+    assert 'max-age=' in raw_client.get('/dashboard',base_url='https://localhost').headers['Strict-Transport-Security']
+
+
+def test_reject_malformed_unicode_preserve_valid_text(client):
+    transaction={'type':'income','amount':1,'date':'2026-01-01'}
+    for field in ('category','description'):
+        r=client.post('/api/transactions',json={**transaction,field:'\ud800'})
+        assert r.status_code==400 and r.is_json
+    r=client.post('/api/goals',json={'title':'\ud800','target_amount':1})
+    assert r.status_code==400 and r.is_json
+    assert client.post('/api/transactions',json={**transaction,'description':'Қазақ Русский English'}).status_code==201
+    assert client.post('/api/goals',json={'title':'Қазақ Русский English','target_amount':1}).status_code==201
+
+
+def test_schema_validation_rejects_version_only_and_missing_index(tmp_path):
+    from database import check_database,migrate_database,migrate_security_v2,migrate_goals_v3,migrate_idempotency_v4
+    bad=tmp_path/'bad.db'
+    with sqlite3.connect(bad) as c: c.execute('PRAGMA user_version = 4')
+    with pytest.raises(RuntimeError): check_database(bad)
+    db=tmp_path/'ok.db';migrate_database(db);migrate_security_v2(db);migrate_goals_v3(db);migrate_idempotency_v4(db)
+    check_database(db)
+    with sqlite3.connect(db) as c: c.execute('DROP INDEX idx_goals_user_id')
+    with pytest.raises(RuntimeError): check_database(db)
+
+
+def test_goal_delete_compare_saved_is_atomic(client):
+    client.post('/api/transactions',json={'type':'income','amount':100,'date':'2026-01-01'})
+    gid=client.post('/api/goals',json={'title':'Goal','target_amount':100}).get_json()['id']
+    assert client.post(f'/api/goals/{gid}/deposit',json={'amount':20}).status_code==200
+    r=client.delete(f'/api/goals/{gid}',headers={'If-Goal-Saved':'0'})
+    assert r.status_code==409 and r.get_json()['code']=='goal_changed'
+    assert client.get('/api/goals/summary').get_json()['reserved_savings']==20
+    assert client.delete(f'/api/goals/{gid}',headers={'If-Goal-Saved':'20'}).status_code==204
+
+
+def test_obviously_weak_keys_rejected(raw_client):
+    from app import create_app
+    db=raw_client.application.config['DATABASE']
+    for key in ('abcdefgh'*4, 'changeme-with-many-characters-123456', 'your-secret-key-1234567890123456789'):
+        with pytest.raises(RuntimeError,match='SECRET_KEY'):
+            create_app(db, {'SECRET_KEY':key})
+
+
+def test_unicode_credentials_and_json_errors(raw_client):
+    c=AuthenticatedClient(raw_client)
+    for data in ({'username':'bob\ud800','password':'valid-password-123'}, {'username':'bobby','password':'valid-password-\ud800'}):
+        response=c.post('/api/auth/register',json=data)
+        assert response.status_code==400 and response.is_json
+    token=raw_client.get('/api/auth/csrf').get_json()['csrf_token']
+    for body, status in [('{bad',400), ('x'*17000,413)]:
+        response=raw_client.post('/api/auth/register',data=body,content_type='application/json',headers={'X-CSRF-Token':token})
+        assert response.status_code==status and response.is_json
