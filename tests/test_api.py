@@ -871,6 +871,90 @@ def test_schema_validation_rejects_version_only_and_missing_index(tmp_path):
     with pytest.raises(RuntimeError): check_database(db)
 
 
+def test_schema_validation_requires_goal_and_idempotency_checks(tmp_path):
+    from database import check_database,migrate_database,migrate_security_v2,migrate_goals_v3,migrate_idempotency_v4
+    def database(name):
+        path=tmp_path/name;migrate_database(path);migrate_security_v2(path);migrate_goals_v3(path);migrate_idempotency_v4(path);return path
+    def replace(path,table,ddl,index):
+        with sqlite3.connect(path) as c:
+            c.execute(f'DROP TABLE {table}');c.execute(ddl);c.execute(index)
+    goal_checks=["CHECK(length(trim(title)) > 0)","CHECK(length(title) <= 100)","CHECK(target_amount > 0)","CHECK(saved_amount >= 0)","CHECK(saved_amount <= target_amount)"]
+    for missing in range(len(goal_checks)):
+        db=database(f'goal-{missing}.db');checks=', '.join(check for index,check in enumerate(goal_checks) if index != missing)
+        replace(db,'goals',f'''CREATE TABLE goals (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id), title TEXT NOT NULL, target_amount INTEGER NOT NULL, saved_amount INTEGER NOT NULL DEFAULT 0, deadline TEXT, created_at TEXT NOT NULL, {checks})''','CREATE INDEX idx_goals_user_id ON goals(user_id)')
+        with pytest.raises(RuntimeError,match='goals missing CHECK'): check_database(db)
+    idempotency_checks=["CHECK(length(idempotency_key) = 36)","CHECK(length(request_fingerprint) = 64)","CHECK(length(response_body) <= 16384)"]
+    for missing in range(len(idempotency_checks)):
+        db=database(f'idempotency-{missing}.db');checks=', '.join(check for index,check in enumerate(idempotency_checks) if index != missing)
+        replace(db,'idempotency_records',f'''CREATE TABLE idempotency_records (user_id INTEGER NOT NULL REFERENCES users(id), idempotency_key TEXT NOT NULL, operation TEXT NOT NULL, resource_id INTEGER, request_fingerprint TEXT NOT NULL, response_status INTEGER NOT NULL, response_body TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, UNIQUE(user_id, idempotency_key), {checks})''','CREATE INDEX idx_idempotency_expiry ON idempotency_records(expires_at)')
+        with pytest.raises(RuntimeError,match='idempotency_records missing CHECK'): check_database(db)
+
+
+def test_schema_validation_accepts_formatted_checks_and_is_read_only(tmp_path):
+    from hashlib import sha256
+    from database import check_database,migrate_database,migrate_security_v2,migrate_goals_v3,migrate_idempotency_v4
+    db=tmp_path/'formatted.db';migrate_database(db);migrate_security_v2(db);migrate_goals_v3(db);migrate_idempotency_v4(db)
+    with sqlite3.connect(db) as c:
+        c.execute('DROP TABLE goals')
+        c.execute('''CREATE TABLE "goals" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "user_id" INTEGER NOT NULL REFERENCES "users"("id"), "title" TEXT NOT NULL CHECK ( LENGTH ( TRIM ( "title" ) ) > 0 ), "target_amount" INTEGER NOT NULL CHECK ( "target_amount" > 0 ), "saved_amount" INTEGER NOT NULL DEFAULT 0 CHECK ( "saved_amount" >= 0 ) CHECK ( "saved_amount" <= "target_amount" ), "deadline" TEXT, "created_at" TEXT NOT NULL, CHECK ( LENGTH("title") <= 100 ))''')
+        c.execute('CREATE INDEX idx_goals_user_id ON goals(user_id)')
+        c.execute('DROP TABLE idempotency_records')
+        c.execute('''CREATE TABLE [idempotency_records] ([user_id] INTEGER NOT NULL REFERENCES [users]([id]), [idempotency_key] TEXT NOT NULL CHECK ( LENGTH([idempotency_key]) = 36 ), [operation] TEXT NOT NULL, [resource_id] INTEGER, [request_fingerprint] TEXT NOT NULL CHECK (LENGTH([request_fingerprint]) = 64), [response_status] INTEGER NOT NULL, [response_body] TEXT NOT NULL CHECK ( LENGTH([response_body]) <= 16384 ), [created_at] INTEGER NOT NULL, [expires_at] INTEGER NOT NULL, UNIQUE([user_id], [idempotency_key]))''')
+        c.execute('CREATE INDEX idx_idempotency_expiry ON idempotency_records(expires_at)')
+    before=sha256(db.read_bytes()).digest();check_database(db);assert sha256(db.read_bytes()).digest()==before
+
+
+def test_schema_validation_ignores_comment_and_string_lookalikes(tmp_path):
+    from database import check_database,migrate_database,migrate_security_v2,migrate_goals_v3,migrate_idempotency_v4
+    db=tmp_path/'lookalike.db';migrate_database(db);migrate_security_v2(db);migrate_goals_v3(db);migrate_idempotency_v4(db)
+    with sqlite3.connect(db) as c:
+        c.execute('DROP TABLE goals')
+        c.execute("""CREATE TABLE goals (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id), title TEXT NOT NULL CHECK(length(trim(title)) > 0 AND length(title) <= 100), target_amount INTEGER NOT NULL CHECK(target_amount > 0), saved_amount INTEGER NOT NULL DEFAULT 0 CHECK(saved_amount >= 0) /* CHECK(saved_amount <= target_amount) */ , deadline TEXT, created_at TEXT NOT NULL, CHECK('saved_amount <= target_amount'))""")
+        c.execute('CREATE INDEX idx_goals_user_id ON goals(user_id)')
+    with pytest.raises(RuntimeError,match='saved_amount <= target_amount'): check_database(db)
+
+
+def test_schema_validation_accepts_supported_legacy_transactions(tmp_path):
+    from database import check_database,migrate_database,migrate_security_v2,migrate_goals_v3,migrate_idempotency_v4
+    db=tmp_path/'legacy.db'
+    with sqlite3.connect(db) as c:
+        c.execute('CREATE TABLE transactions (id INTEGER PRIMARY KEY, type TEXT NOT NULL, amount INTEGER NOT NULL, category TEXT, description TEXT, date TEXT NOT NULL)')
+    migrate_database(db);migrate_security_v2(db);migrate_goals_v3(db);migrate_idempotency_v4(db);check_database(db)
+
+
+def test_schema_validation_rejects_malformed_outer_ddl(tmp_path):
+    from database import _check_expressions,check_database,migrate_database,migrate_security_v2,migrate_goals_v3,migrate_idempotency_v4
+    def database(name):
+        db=tmp_path/name;migrate_database(db);migrate_security_v2(db);migrate_goals_v3(db);migrate_idempotency_v4(db);return db
+    def rewrite_master(db,suffix):
+        with sqlite3.connect(db) as c:
+            sql=c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='goals'").fetchone()[0]
+            c.execute('PRAGMA writable_schema=ON')
+            c.execute("UPDATE sqlite_master SET sql = ? WHERE type='table' AND name='goals'",(sql+suffix,))
+            c.execute('PRAGMA writable_schema=OFF')
+    canonical="CREATE TABLE goals (CHECK(length(trim(title)) > 0), CHECK(length(title) <= 100), CHECK(target_amount > 0), CHECK(saved_amount >= 0), CHECK(saved_amount <= target_amount))"
+    for suffix in (')', ' STRICT', ' ('):
+        with pytest.raises(ValueError): _check_expressions(canonical+suffix)
+    assert len(_check_expressions(canonical+';'))==5
+    for name,suffix in (('trailing-close.db',')'),('unexpected-token.db',' STRICT'),('unmatched-open.db',' (')):
+        db=database(name);rewrite_master(db,suffix)
+        with pytest.raises((RuntimeError,sqlite3.DatabaseError)): check_database(db)
+    db=database('semicolon.db');rewrite_master(db,';');check_database(db)
+
+
+def test_schema_validation_handles_escaped_ddl_and_nested_boolean_checks(tmp_path):
+    from database import check_database,migrate_database,migrate_security_v2,migrate_goals_v3,migrate_idempotency_v4
+    db=tmp_path/'escaped-ddl.db';migrate_database(db);migrate_security_v2(db);migrate_goals_v3(db);migrate_idempotency_v4(db)
+    with sqlite3.connect(db) as c:
+        c.execute('DROP TABLE goals')
+        c.execute('''CREATE TABLE goals (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id), title TEXT NOT NULL CHECK((length(trim(title)) > 0) AND (length(title) <= 100)), target_amount INTEGER NOT NULL CHECK(target_amount > 0), saved_amount INTEGER NOT NULL DEFAULT 0 CHECK((saved_amount >= 0) AND (saved_amount <= target_amount)), deadline TEXT, created_at TEXT NOT NULL, "note""quoted" TEXT CHECK('it''s only a string'))''')
+        c.execute('CREATE INDEX idx_goals_user_id ON goals(user_id)')
+        c.execute('DROP TABLE idempotency_records')
+        c.execute('''CREATE TABLE `idempotency_records` (user_id INTEGER NOT NULL REFERENCES users(id), idempotency_key TEXT NOT NULL CHECK(length(idempotency_key) = 36), operation TEXT NOT NULL, resource_id INTEGER, request_fingerprint TEXT NOT NULL CHECK(length(request_fingerprint) = 64), response_status INTEGER NOT NULL, response_body TEXT NOT NULL CHECK(length(response_body) <= 16384), created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, `note``quoted` TEXT CHECK('it''s only a string'), UNIQUE(user_id, idempotency_key))''')
+        c.execute('CREATE INDEX idx_idempotency_expiry ON idempotency_records(expires_at)')
+    check_database(db)
+
+
 def test_goal_delete_compare_saved_is_atomic(client):
     client.post('/api/transactions',json={'type':'income','amount':100,'date':'2026-01-01'})
     gid=client.post('/api/goals',json={'title':'Goal','target_amount':100}).get_json()['id']
