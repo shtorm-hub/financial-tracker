@@ -19,12 +19,16 @@ from database import (add_transaction, check_database, create_user, database_pat
                       get_session_user, update_transaction, create_session,
                       reserve_login_attempt, revoke_session, FinancialConflict,
                       list_goals, goal_summary, create_goal, change_goal, remove_goal,
-                      move_goal_funds, idempotent_financial_operation)
+                      move_goal_funds, idempotent_financial_operation, reserve_registration_attempt)
 
 MAX_AMOUNT = 2**63 - 1
 MAX_CATEGORY_LENGTH = 100
 MAX_DESCRIPTION_LENGTH = 1000
 USERNAME_PATTERN = re.compile(r'^[a-z0-9_]{3,32}$')
+def valid_unicode(value):
+    return isinstance(value, str) and not any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+
+
 DUMMY_HASH = generate_password_hash('not-a-real-account-password', method='scrypt')
 
 
@@ -40,10 +44,10 @@ def validate_transaction(data):
     if type(amount) is not int or not 0 < amount <= MAX_AMOUNT:
         return None, 'Invalid amount'
     category = data.get('category')
-    if category is not None and (not isinstance(category, str) or len(category) > MAX_CATEGORY_LENGTH):
+    if category is not None and (not valid_unicode(category) or len(category) > MAX_CATEGORY_LENGTH):
         return None, 'Invalid category'
     description = data.get('description')
-    if description is not None and (not isinstance(description, str) or len(description) > MAX_DESCRIPTION_LENGTH):
+    if description is not None and (not valid_unicode(description) or len(description) > MAX_DESCRIPTION_LENGTH):
         return None, 'Invalid description'
     date = data.get('date')
     if not isinstance(date, str):
@@ -59,7 +63,7 @@ def credentials(data, registration=False):
     if not isinstance(data, dict):
         return None
     username, password = data.get('username'), data.get('password')
-    if not isinstance(username, str) or not isinstance(password, str):
+    if not valid_unicode(username) or not valid_unicode(password):
         return None
     username = username.strip().lower()
     if not USERNAME_PATTERN.fullmatch(username) or len(password) > 256 or (registration and len(password) < 12):
@@ -74,16 +78,21 @@ def create_app(database=None, config=None):
                       SESSION_COOKIE_SECURE=True, SESSION_COOKIE_SAMESITE='Lax',
                       PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
                       TRUSTED_PROXY_HOPS=int(os.environ.get('FINANCIAL_TRUSTED_PROXY_HOPS', '0')),
-                      LOGIN_WINDOW=60, LOGIN_IP_LIMIT=30, LOGIN_USER_LIMIT=5)
+                      LOGIN_WINDOW=60, LOGIN_IP_LIMIT=30, LOGIN_USER_LIMIT=5,
+                      REGISTRATION_WINDOW=60, REGISTRATION_IP_LIMIT=10,
+                      ENABLE_HSTS=os.environ.get('FINANCIAL_ENABLE_HSTS', '0') == '1')
     if config:
         app.config.update(config)
     key = app.config['SECRET_KEY']
-    if not isinstance(key, str) or len(key) < 32 or len(set(key)) < 8:
+    if (not valid_unicode(key) or len(key) < 32 or len(set(key)) < 8
+            or any(key == key[:size] * (len(key) // size) for size in range(1, len(key) // 2 + 1) if len(key) % size == 0)
+            or any(word in key.lower() for word in ('changeme', 'password', 'your-secret', 'default-secret'))
+            or any(run in key.lower() for run in ('abcdefghijklmnop', 'ponmlkjihgfedcba', '0123456789012345', '9876543210987654'))):
         raise RuntimeError('Set FINANCIAL_SECRET_KEY to a random secret of at least 32 characters')
     hops = app.config['TRUSTED_PROXY_HOPS']
     if type(hops) is not int or not 0 <= hops <= 10:
         raise RuntimeError('TRUSTED_PROXY_HOPS must be an integer between 0 and 10')
-    for setting in ('LOGIN_WINDOW', 'LOGIN_IP_LIMIT', 'LOGIN_USER_LIMIT'):
+    for setting in ('LOGIN_WINDOW', 'LOGIN_IP_LIMIT', 'LOGIN_USER_LIMIT', 'REGISTRATION_WINDOW', 'REGISTRATION_IP_LIMIT'):
         if type(app.config[setting]) is not int or app.config[setting] < 1:
             raise RuntimeError(f'{setting} must be a positive integer')
     if hops:
@@ -134,8 +143,15 @@ def create_app(database=None, config=None):
 
     @app.after_request
     def prevent_sensitive_caching(response):
-        if request.path.startswith('/api/'):
+        if request.path.startswith('/api/') or request.path in ('/dashboard', '/login', '/register'):
             response.headers['Cache-Control'] = 'no-store'
+        response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        response.headers['X-Frame-Options'] = 'DENY'
+        response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
+        response.headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=()'
+        if current_app.config['ENABLE_HSTS'] and request.is_secure:
+            response.headers['Strict-Transport-Security'] = 'max-age=31536000'
         return response
 
     @app.get('/')
@@ -166,6 +182,13 @@ def create_app(database=None, config=None):
         if values is None:
             return {'error': 'Invalid username or password'}, 400
         username, password = values
+        try:
+            client_ip = str(ipaddress.ip_address(request.remote_addr or ''))
+        except ValueError:
+            return {'error': 'Client address unavailable'}, 503
+        retry = reserve_registration_attempt(current_app.config['DATABASE'], 'reg:' + keyed_hash('registration-ip:' + client_ip), int(time.time()), app.config['REGISTRATION_WINDOW'], app.config['REGISTRATION_IP_LIMIT'])
+        if retry:
+            return {'error': 'Too many registration attempts'}, 429, {'Retry-After': str(retry)}
         try:
             create_user(username, generate_password_hash(password, method='scrypt'), current_app.config['DATABASE'])
         except sqlite3.IntegrityError:
@@ -270,7 +293,7 @@ def create_app(database=None, config=None):
         if not isinstance(data, dict) or set(data) - {'title', 'target_amount', 'deadline'}:
             return None
         title, target, deadline = data.get('title'), data.get('target_amount'), data.get('deadline')
-        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 100:
+        if not valid_unicode(title) or not title.strip() or len(title.strip()) > 100:
             return None
         if type(target) is not int or not 0 < target <= MAX_AMOUNT:
             return None
@@ -309,7 +332,10 @@ def create_app(database=None, config=None):
 
     @app.delete('/api/goals/<int:goal_id>')
     def goals_delete(goal_id):
-        if goal_id > MAX_AMOUNT or not remove_goal(current_app.config['DATABASE'], g.user['id'], goal_id):
+        expected = request.headers.get('If-Goal-Saved')
+        if expected is not None and (not re.fullmatch(r'(?:0|[1-9][0-9]{0,18})', expected) or int(expected) > MAX_AMOUNT):
+            return {'error': 'Invalid expected savings', 'code': 'invalid_expected_savings'}, 400
+        if goal_id > MAX_AMOUNT or not remove_goal(current_app.config['DATABASE'], g.user['id'], goal_id, int(expected) if expected is not None else None):
             return {'error': 'Goal not found', 'code': 'goal_not_found'}, 404
         return '', 204
 
